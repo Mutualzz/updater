@@ -89,9 +89,14 @@ impl UpdateManifest {
         self.asset_for_current_platform()?.updater_version
     }
 
-    pub fn asar_update(&self) -> Option<AsarUpdate> {
+     pub fn asar_update(&self) -> Option<AsarUpdate> {
         #[cfg(target_os = "macos")]
         {
+            return None;
+        }
+
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("APPIMAGE").is_some() {
             return None;
         }
 

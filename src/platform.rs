@@ -77,15 +77,7 @@ pub fn install_dir() -> PathBuf {
         .to_path_buf();
 
     #[cfg(target_os = "linux")]
-    {
-        if let Ok(appimage_path) = std::env::var("APPIMAGE") {
-            let p = PathBuf::from(appimage_path);
-            if let Some(parent) = p.parent() {
-                return parent.to_path_buf();
-            }
-        }
-        return dir.to_path_buf();
-    }
+    return dir.to_path_buf();
 
     #[cfg(target_os = "windows")]
     return dir.to_path_buf();
@@ -375,15 +367,46 @@ fn update_format(path: &std::path::Path) -> String {
         .to_string()
 }
 
+#[cfg(target_os = "linux")]
+fn close_inherited_descriptors_on_exec() {
+    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+        return;
+    };
+    let descriptors: Vec<i32> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|descriptor| *descriptor > 2)
+        .collect();
+
+    for descriptor in descriptors {
+        unsafe {
+            let flags = libc::fcntl(descriptor, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(descriptor, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 fn relaunch_bootstrapper() -> ! {
-    let exe = crate::layout::bootstrapper_at_data_root();
+    #[cfg(target_os = "linux")]
+    let executable = match std::env::var_os("APPIMAGE") {
+        Some(appimage_path) => {
+            close_inherited_descriptors_on_exec();
+            PathBuf::from(appimage_path)
+        }
+        None => crate::layout::bootstrapper_at_data_root(),
+    };
 
-    info!("Relaunching bootstrapper: {}", exe.display());
+    #[cfg(not(target_os = "linux"))]
+    let executable = crate::layout::bootstrapper_at_data_root();
+
+    info!("Relaunching bootstrapper: {}", executable.display());
     std::thread::sleep(std::time::Duration::from_secs(1));
     use std::os::unix::process::CommandExt;
-    let err = std::process::Command::new(&exe).exec();
-    panic!("Failed to re-exec: {}", err);
+    let error = std::process::Command::new(&executable).exec();
+    panic!("Failed to re-exec: {}", error);
 }
 
 #[cfg(windows)]
