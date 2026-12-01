@@ -97,7 +97,10 @@ pub fn exec_into_electron() -> ! {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let err = std::process::Command::new(&electron_path).exec();
+        let links = std::env::args().filter(|argument| argument.starts_with("mutualzz://"));
+        let err = std::process::Command::new(&electron_path)
+            .args(links)
+            .exec();
         panic!("exec failed: {}", err);
     }
 
