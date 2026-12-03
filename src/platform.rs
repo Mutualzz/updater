@@ -1,43 +1,64 @@
-use log::info;
+use crate::layout::Runtime;
+use log::{info, warn};
 use std::path::{Path, PathBuf};
 
-pub fn electron_exe_path() -> PathBuf {
-    if let Ok(path) = std::env::var("UPDATER_ELECTRON_PATH") {
-        return PathBuf::from(path);
+fn exe_in_app_dir(app_dir: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let mac = app_dir
+            .join("Mutualzz.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("MutualzzApp");
+        if mac.is_file() {
+            return Some(mac);
+        }
+        let flat = app_dir.join("Contents").join("MacOS").join("MutualzzApp");
+        if flat.is_file() {
+            return Some(flat);
+        }
     }
 
-    if let Some(app_dir) = crate::layout::resolve_active_app_dir() {
-        #[cfg(target_os = "macos")]
-        {
-            let mac = app_dir
-                .join("Mutualzz.app")
-                .join("Contents")
-                .join("MacOS")
-                .join("MutualzzApp");
-            if mac.is_file() {
-                return mac;
-            }
-            let flat = app_dir.join("Contents").join("MacOS").join("MutualzzApp");
-            if flat.is_file() {
-                return flat;
-            }
+    #[cfg(target_os = "windows")]
+    {
+        let exe = app_dir.join("mutualzz.exe");
+        if exe.is_file() {
+            return Some(exe);
         }
+    }
 
-        #[cfg(target_os = "windows")]
-        {
-            let exe = app_dir.join("mutualzz.exe");
-            if exe.is_file() {
-                return exe;
-            }
+    #[cfg(target_os = "linux")]
+    {
+        let bin = app_dir.join("mutualzz-bin");
+        if bin.is_file() {
+            return Some(bin);
         }
+    }
 
-        #[cfg(target_os = "linux")]
-        {
-            let bin = app_dir.join("mutualzz-bin");
-            if bin.is_file() {
-                return bin;
-            }
-        }
+    None
+}
+
+pub fn runtime_exe_path(runtime: Runtime) -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("UPDATER_ELECTRON_PATH") {
+        return Some(PathBuf::from(path));
+    }
+
+    match runtime {
+        Runtime::Electron => Some(electron_exe_path()),
+        Runtime::Rust => crate::layout::resolve_runtime_app_dir(Runtime::Rust)
+            .and_then(|app_dir| exe_in_app_dir(&app_dir)),
+    }
+}
+
+fn electron_exe_path() -> PathBuf {
+    if let Some(exe) = crate::layout::resolve_runtime_app_dir(Runtime::Electron)
+        .and_then(|app_dir| exe_in_app_dir(&app_dir))
+    {
+        return exe;
+    }
+
+    if crate::layout::running_from_runtime(Runtime::Rust) {
+        return missing_electron_path();
     }
 
     let bootstrapper = std::env::current_exe().expect("Cannot resolve bootstrapper path");
@@ -54,7 +75,12 @@ pub fn electron_exe_path() -> PathBuf {
 }
 
 pub fn install_dir() -> PathBuf {
-    if let Some(app_dir) = crate::layout::resolve_active_app_dir() {
+    if crate::layout::resolve_runtime_app_dir(Runtime::Electron).is_none()
+        && crate::layout::running_from_runtime(Runtime::Rust)
+    {
+        return missing_electron_path();
+    }
+    if let Some(app_dir) = crate::layout::resolve_runtime_app_dir(Runtime::Electron) {
         #[cfg(target_os = "macos")]
         {
             let bundled = app_dir.join("Mutualzz.app");
@@ -83,23 +109,107 @@ pub fn install_dir() -> PathBuf {
     return dir.to_path_buf();
 }
 
-pub fn just_updated_marker() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")))
-        .join("Mutualzz")
-        .join("just-updated")
+pub fn is_runtime_installed(runtime: Runtime) -> bool {
+    match runtime {
+        Runtime::Electron => electron_exe_path().is_file(),
+        Runtime::Rust => crate::layout::resolve_runtime_app_dir(Runtime::Rust)
+            .and_then(|app_dir| exe_in_app_dir(&app_dir))
+            .is_some(),
+    }
 }
 
-pub fn exec_into_electron() -> ! {
-    let electron_path = electron_exe_path();
-    info!("Launching Electron: {}", electron_path.display());
+fn missing_electron_path() -> PathBuf {
+    crate::layout::data_root().join("electron-not-installed")
+}
+
+pub fn launch_runtime() -> Runtime {
+    launch_target().0
+}
+
+fn launch_target() -> (Runtime, PathBuf) {
+    let runtime = crate::layout::read_active_runtime();
+    if let Some(path) = runtime_exe_path(runtime) {
+        return (runtime, path);
+    }
+    warn!(
+        "No installed {:?} runtime found, launching Electron",
+        runtime
+    );
+    if runtime != Runtime::Electron {
+        if let Err(error) = crate::layout::set_active_runtime(Runtime::Electron) {
+            warn!("Could not reset the runtime to Electron: {}", error);
+        }
+    }
+    (Runtime::Electron, electron_exe_path())
+}
+
+const COUNTED_LAUNCH_FLAG: &str = "--counted-launch";
+const LAUNCHED_BY_UPDATER_VARIABLE: &str = "MUTUALZZ_LAUNCHED_BY_UPDATER";
+const RUST_INSTANCE_SOCKET: &str = "mutualzz-desktop.sock";
+
+fn is_rust_primary_running() -> bool {
+    use interprocess::local_socket::{prelude::*, GenericNamespaced, Stream};
+    let Ok(name) = RUST_INSTANCE_SOCKET.to_ns_name::<GenericNamespaced>() else {
+        return false;
+    };
+    Stream::connect(name).is_ok()
+}
+
+pub fn fall_back_from_crashing_rust() -> bool {
+    if crate::layout::read_active_runtime() != Runtime::Rust {
+        return false;
+    }
+    let launch_count = crate::layout::read_rust_launch_count();
+    if !crate::layout::has_exhausted_rust_launches(launch_count) {
+        return false;
+    }
+    if is_rust_primary_running() {
+        info!("Rust is already running, keeping it");
+        return false;
+    }
+    if !is_runtime_installed(Runtime::Electron) {
+        warn!(
+            "Rust failed to start {} times but Electron is not installed",
+            launch_count
+        );
+        return false;
+    }
+    if let Err(error) = crate::layout::set_active_runtime(Runtime::Electron) {
+        warn!("Could not fall back to Electron: {}", error);
+        return false;
+    }
+    crate::layout::clear_rust_launch_count();
+    warn!(
+        "Rust failed to start {} times, switched back to Electron",
+        launch_count
+    );
+    true
+}
+
+fn count_rust_launch(runtime: Runtime) {
+    if runtime != Runtime::Rust {
+        return;
+    }
+    let launch_count = crate::layout::read_rust_launch_count().saturating_add(1);
+    if let Err(error) = crate::layout::write_rust_launch_count(launch_count) {
+        warn!("Could not record the Rust launch: {}", error);
+    }
+}
+
+pub fn exec_into_active_runtime() -> ! {
+    let (runtime, executable_path) = launch_target();
+    info!("Launching {:?}: {}", runtime, executable_path.display());
+    count_rust_launch(runtime);
+    let counted_flag = (runtime == Runtime::Rust).then_some(COUNTED_LAUNCH_FLAG);
 
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let links = std::env::args().filter(|argument| argument.starts_with("mutualzz://"));
-        let err = std::process::Command::new(&electron_path)
+        let links = forwarded_links();
+        let err = std::process::Command::new(&executable_path)
+            .args(counted_flag)
             .args(links)
+            .env(LAUNCHED_BY_UPDATER_VARIABLE, "1")
             .exec();
         panic!("exec failed: {}", err);
     }
@@ -110,35 +220,61 @@ pub fn exec_into_electron() -> ! {
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x01000000;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
 
-        let dir = electron_path.parent().expect("No parent dir for Electron");
+        let dir = executable_path.parent().expect("No parent dir for the app");
+        let links = forwarded_links();
 
-        std::process::Command::new(&electron_path)
+        std::process::Command::new(&executable_path)
+            .args(counted_flag)
+            .args(links)
+            .env(LAUNCHED_BY_UPDATER_VARIABLE, "1")
             .current_dir(dir)
             .creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP)
             .spawn()
-            .expect("Failed to launch Electron");
+            .expect("Failed to launch the app");
         std::process::exit(0);
     }
 }
 
 pub async fn apply_update(
+    runtime: Runtime,
     update_path: &Path,
     version: &str,
     electron_version: Option<&str>,
     updater_version: Option<&str>,
+    activate: bool,
 ) -> anyhow::Result<()> {
-    info!("Applying {} for version {}", update_path.display(), version);
+    info!(
+        "Applying {} for {:?} version {}",
+        update_path.display(),
+        runtime,
+        version
+    );
 
     let format = update_format(update_path);
+
+    if runtime == Runtime::Rust && format != "zip" {
+        return Err(anyhow::anyhow!(
+            "Unsupported update format for the new app: {}",
+            format
+        ));
+    }
 
     match format.as_str() {
         "asar" => {
             apply_asar_update(update_path, version).await?;
-            finish_apply(version, electron_version, updater_version);
+            finish_apply(Runtime::Electron, version, electron_version);
         }
 
         "zip" => {
-            apply_zip_package(update_path, version, electron_version, updater_version).await?;
+            apply_zip_package(
+                runtime,
+                update_path,
+                version,
+                electron_version,
+                updater_version,
+                activate,
+            )
+            .await?;
         }
 
         #[cfg(target_os = "linux")]
@@ -151,7 +287,10 @@ pub async fn apply_update(
         #[cfg(target_os = "linux")]
         "AppImage" => {
             apply_appimage(update_path, &install_dir()).await?;
-            finish_apply(version, electron_version, updater_version);
+            finish_apply(Runtime::Electron, version, electron_version);
+            if let Some(updater_version) = updater_version {
+                crate::update::raise_installed_updater_version(updater_version);
+            }
             relaunch_bootstrapper();
         }
 
@@ -168,43 +307,53 @@ pub async fn apply_update(
     Ok(())
 }
 
-fn finish_apply(
-    version: &str,
-    electron_version: Option<&str>,
-    updater_version: Option<&str>,
-) {
-    crate::update::set_installed_version(version);
-    if let Some(ev) = electron_version {
-        crate::update::set_installed_electron_version(ev);
+fn finish_apply(runtime: Runtime, version: &str, electron_version: Option<&str>) {
+    crate::update::set_installed_version(runtime, version);
+    if runtime == Runtime::Electron {
+        if let Some(ev) = electron_version {
+            crate::update::set_installed_electron_version(ev);
+        }
     }
-    if let Some(uv) = updater_version {
-        crate::update::set_installed_updater_version(uv);
-    }
-    std::fs::write(just_updated_marker(), version.as_bytes()).ok();
-    crate::update::cleanup_packages_dir();
+    std::fs::write(
+        crate::layout::just_updated_path(runtime),
+        version.as_bytes(),
+    )
+    .ok();
+    crate::update::cleanup_packages_dir(runtime);
 }
 
 pub async fn apply_zip_package(
+    runtime: Runtime,
     zip_path: &Path,
     version: &str,
     electron_version: Option<&str>,
     updater_version: Option<&str>,
+    activate: bool,
 ) -> anyhow::Result<()> {
-    let dest = crate::layout::app_version_dir(version);
+    let dest = crate::layout::install_root(runtime, version);
     if dest.exists() {
         tokio::fs::remove_dir_all(&dest).await.ok();
     }
 
     extract_zip_package(zip_path, &dest).await?;
-    crate::layout::set_current_version(version);
-    crate::layout::hoist_windows_update_exe(&dest)?;
+    if exe_in_app_dir(&dest).is_none() {
+        tokio::fs::remove_dir_all(&dest).await.ok();
+        anyhow::bail!("The {:?} package has no app to launch", runtime);
+    }
+    crate::layout::set_current_version(runtime, version);
 
-    finish_apply(version, electron_version, updater_version);
+    if activate {
+        crate::layout::set_active_runtime(runtime)
+            .map_err(|error| anyhow::anyhow!("Could not switch: {}", error))?;
+    }
+
+    finish_apply(runtime, version, electron_version);
+    crate::layout::adopt_updater_from(&dest, updater_version);
 
     #[cfg(target_os = "windows")]
     {
         let _ = crate::install::rewrite_windows_shortcuts();
-        let _ = crate::install::register_windows_uninstall_entry(version);
+        let _ = crate::install::register_windows_uninstall_entry();
     }
 
     tokio::fs::remove_file(zip_path).await.ok();
@@ -408,7 +557,10 @@ fn relaunch_bootstrapper() -> ! {
     info!("Relaunching bootstrapper: {}", executable.display());
     std::thread::sleep(std::time::Duration::from_secs(1));
     use std::os::unix::process::CommandExt;
-    let error = std::process::Command::new(&executable).exec();
+    let error = std::process::Command::new(&executable)
+        .args(forwarded_links())
+        .exec();
+    log::error!("Failed to relaunch {}: {}", executable.display(), error);
     panic!("Failed to re-exec: {}", error);
 }
 
@@ -422,10 +574,52 @@ fn relaunch_bootstrapper() -> ! {
     info!("Relaunching bootstrapper: {}", exe.display());
     std::thread::sleep(std::time::Duration::from_secs(1));
     std::process::Command::new(&exe)
+        .args(forwarded_links())
         .creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP)
         .spawn()
+        .inspect_err(|error| log::error!("Failed to relaunch {}: {}", exe.display(), error))
         .expect("Failed to relaunch bootstrapper");
     std::process::exit(0);
+}
+
+#[cfg(unix)]
+pub async fn wait_for_process_exit(pid: u32, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if !alive {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(windows)]
+pub async fn wait_for_process_exit(pid: u32, timeout: std::time::Duration) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    let milliseconds = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+    tokio::task::spawn_blocking(move || unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            return true;
+        }
+        let result = WaitForSingleObject(process, milliseconds);
+        CloseHandle(process);
+        result == WAIT_OBJECT_0
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn forwarded_links() -> impl Iterator<Item = String> {
+    std::env::args().filter(|argument| argument.starts_with("mutualzz://"))
 }
 
 pub fn asar_dest_path() -> PathBuf {
@@ -461,8 +655,12 @@ pub async fn apply_asar_update(asar_path: &std::path::Path, version: &str) -> an
     tokio::fs::rename(&tmp, &dest).await?;
     tokio::fs::remove_file(asar_path).await.ok();
 
-    crate::update::set_installed_version(version);
-    std::fs::write(just_updated_marker(), version.as_bytes()).ok();
+    crate::update::set_installed_version(Runtime::Electron, version);
+    std::fs::write(
+        crate::layout::just_updated_path(Runtime::Electron),
+        version.as_bytes(),
+    )
+    .ok();
     info!("Asar hot-swap applied");
     Ok(())
 }

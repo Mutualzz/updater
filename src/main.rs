@@ -16,6 +16,7 @@ pub enum SplashCmd {
     SetProgress(f64),
     HideProgress,
     SetAllowSkip(bool),
+    BlockClose(bool),
     Close,
 }
 
@@ -41,16 +42,16 @@ fn main() {
     }
 
     #[cfg(windows)]
-    if let Some(app_dir) = layout::resolve_active_app_dir() {
-        let _ = layout::hoist_windows_update_exe(&app_dir);
+    for runtime in [layout::Runtime::Electron, layout::Runtime::Rust] {
+        if let Some(app_dir) = layout::resolve_runtime_app_dir(runtime) {
+            let _ = layout::hoist_windows_update_exe(&app_dir);
+        }
     }
 
     #[cfg(windows)]
     {
         if layout::layout_v2_marker().is_file() {
-            if let Some(version) = layout::read_current_version() {
-                let _ = install::register_windows_uninstall_entry(&version);
-            }
+            let _ = install::register_windows_uninstall_entry();
         }
     }
 
@@ -162,7 +163,7 @@ fn main() {
 
                 #[cfg(not(windows))]
                 {
-                    platform::exec_into_electron();
+                    platform::exec_into_active_runtime();
                 }
             }
         } else {
@@ -186,9 +187,11 @@ fn main() {
     let skip_launch = Arc::new(AtomicBool::new(false));
     let (splash_tx, splash_rx) = std::sync::mpsc::channel::<SplashCmd>();
     let splash_tx_async = splash_tx.clone();
+    drop(splash_tx);
     let skip_async = skip_launch.clone();
 
     std::thread::spawn(move || {
+        let _splash_release = SplashReleaseGuard(splash_tx_async.clone());
         let rt = tokio::runtime::Runtime::new().expect("Failed to create Tokio runtime");
         rt.block_on(async_main(splash_tx_async, skip_async));
     });
@@ -270,7 +273,22 @@ async fn async_main(
 ) {
     let _ = splash_tx.send(SplashCmd::SetStatus("Checking for updates...".into()));
 
-    let applied_in_process = match update::apply_staged_or_pending().await {
+    handle_pending_runtime(&splash_tx).await;
+
+    if platform::fall_back_from_crashing_rust() {
+        let _ = splash_tx.send(SplashCmd::SetStatus(
+            "Couldn't start the new Mutualzz, opening classic Mutualzz...".into(),
+        ));
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+
+    let runtime = platform::launch_runtime();
+    info!("Active runtime: {:?}", runtime);
+
+    let _ = splash_tx.send(SplashCmd::BlockClose(true));
+    let staged_result = update::apply_staged_or_pending().await;
+    let _ = splash_tx.send(SplashCmd::BlockClose(false));
+    let applied_in_process = match staged_result {
         Ok(update::StagedApplyOutcome::AppliedInProcess) => true,
         Ok(update::StagedApplyOutcome::None) => false,
         Err(e) => {
@@ -284,10 +302,10 @@ async fn async_main(
     let skip_check = if applied_in_process {
         true
     } else {
-        let marker = platform::just_updated_marker();
+        let marker = layout::just_updated_path(runtime);
         if let Ok(marker_version) = std::fs::read_to_string(&marker) {
             let marker_ver = marker_version.trim();
-            let installed = update::get_installed_version();
+            let installed = update::get_installed_version(runtime);
             std::fs::remove_file(&marker).ok();
 
             if marker_ver == installed {
@@ -305,17 +323,17 @@ async fn async_main(
     };
 
     if skip_check {
-        update::cleanup_update_temp();
+        update::cleanup_update_temp(runtime);
         let _ = splash_tx.send(SplashCmd::SetStatus("Up to date!".into()));
     } else {
         let _ = splash_tx.send(SplashCmd::SetStatus("Checking for updates...".into()));
 
-        match update::check_for_update().await {
+        match update::check_for_update(runtime).await {
             Ok(Some(manifest)) => {
                 info!("Update available: {}", manifest.version);
                 let version = manifest.version.clone();
 
-                if let Some(asar) = manifest.asar_update() {
+                if let Some(asar) = manifest.asar_update(runtime) {
                     info!("Electron runtime unchanged — using fast asar update");
                     let tx = splash_tx.clone();
 
@@ -332,13 +350,17 @@ async fn async_main(
                             let _ = splash_tx.send(SplashCmd::SetProgress(100.0));
                             let _ =
                                 splash_tx.send(SplashCmd::SetStatus("Applying update...".into()));
+                            let _ = splash_tx.send(SplashCmd::BlockClose(true));
 
-                            match platform::apply_asar_update(&path, &version).await {
+                            let apply_result = platform::apply_asar_update(&path, &version).await;
+                            let _ = splash_tx.send(SplashCmd::BlockClose(false));
+                            match apply_result {
                                 Ok(()) => {
-                                    update::cleanup_update_temp();
+                                    update::cleanup_update_temp(runtime);
                                 }
                                 Err(e) => {
                                     error!("Failed to apply asar update: {}", e);
+                                    update::quarantine(&path);
                                     let _ = splash_tx.send(SplashCmd::SetStatus(format!(
                                         "Update failed: {}",
                                         e
@@ -355,17 +377,24 @@ async fn async_main(
                             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
                         }
                     }
-                } else if manifest.package_download_for_current_platform().is_some() {
+                } else if manifest
+                    .package_download_for_current_platform(runtime)
+                    .is_some()
+                {
                     let electron_version = manifest.electron_version_for_current_platform();
                     let updater_version = manifest.updater_version_for_current_platform();
                     let tx = splash_tx.clone();
 
-                    match update::download_update(&manifest, move |percent, bps, dl, total| {
-                        let _ = tx.send(SplashCmd::SetProgress(percent));
-                        let _ = tx.send(SplashCmd::SetStatus(update::format_download_status(
-                            percent, bps, dl, total,
-                        )));
-                    })
+                    match update::download_update(
+                        &manifest,
+                        runtime,
+                        move |percent, bps, dl, total| {
+                            let _ = tx.send(SplashCmd::SetProgress(percent));
+                            let _ = tx.send(SplashCmd::SetStatus(update::format_download_status(
+                                percent, bps, dl, total,
+                            )));
+                        },
+                    )
                     .await
                     {
                         Ok(path) => {
@@ -373,20 +402,25 @@ async fn async_main(
                             let _ = splash_tx.send(SplashCmd::SetProgress(100.0));
                             let _ =
                                 splash_tx.send(SplashCmd::SetStatus("Applying update...".into()));
+                            let _ = splash_tx.send(SplashCmd::BlockClose(true));
 
-                            match platform::apply_update(
+                            let apply_result = platform::apply_update(
+                                runtime,
                                 &path,
                                 &version,
                                 electron_version.as_deref(),
                                 updater_version.as_deref(),
+                                false,
                             )
-                            .await
-                            {
+                            .await;
+                            let _ = splash_tx.send(SplashCmd::BlockClose(false));
+                            match apply_result {
                                 Ok(()) => {
-                                    update::cleanup_update_temp();
+                                    update::cleanup_update_temp(runtime);
                                 }
                                 Err(e) => {
                                     error!("Failed to apply update: {}", e);
+                                    update::quarantine(&path);
                                     let _ = splash_tx.send(SplashCmd::SetStatus(format!(
                                         "Update failed: {}",
                                         e
@@ -442,12 +476,171 @@ async fn async_main(
 
     #[cfg(windows)]
     {
-        platform::exec_into_electron();
+        platform::exec_into_active_runtime();
     }
 
     #[cfg(not(windows))]
     {
         let _ = splash_tx.send(SplashCmd::Close);
-        platform::exec_into_electron();
+        platform::exec_into_active_runtime();
+    }
+}
+
+struct SplashReleaseGuard(std::sync::mpsc::Sender<SplashCmd>);
+
+impl Drop for SplashReleaseGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(SplashCmd::BlockClose(false));
+        if std::thread::panicking() {
+            let _ = self.0.send(SplashCmd::Close);
+        }
+    }
+}
+
+fn switching_status(runtime: layout::Runtime) -> &'static str {
+    match runtime {
+        layout::Runtime::Rust => "Switching to the new Mutualzz...",
+        layout::Runtime::Electron => "Switching to classic Mutualzz...",
+    }
+}
+
+fn downloading_status(runtime: layout::Runtime) -> &'static str {
+    match runtime {
+        layout::Runtime::Rust => "Downloading the new Mutualzz...",
+        layout::Runtime::Electron => "Downloading classic Mutualzz...",
+    }
+}
+
+async fn show_error(splash_tx: &std::sync::mpsc::Sender<SplashCmd>, status: String) {
+    let _ = splash_tx.send(SplashCmd::BlockClose(false));
+    let _ = splash_tx.send(SplashCmd::HideProgress);
+    let _ = splash_tx.send(SplashCmd::SetStatus(status));
+    tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+}
+
+async fn handle_pending_runtime(splash_tx: &std::sync::mpsc::Sender<SplashCmd>) {
+    let Some(pending) = layout::take_pending_runtime() else {
+        return;
+    };
+    info!("Pending runtime request: {:?}", pending);
+    if let Some(pid) = pending.pid {
+        let _ = splash_tx.send(SplashCmd::SetStatus(
+            "Waiting for Mutualzz to close...".into(),
+        ));
+        if !platform::wait_for_process_exit(pid, std::time::Duration::from_secs(20)).await {
+            warn!("Mutualzz (pid {}) did not close, skipping the request", pid);
+            return;
+        }
+    }
+    match pending.action {
+        layout::PendingAction::Update => apply_pending_runtime_update(&pending, splash_tx).await,
+        layout::PendingAction::Switch => switch_runtime(pending.runtime, splash_tx).await,
+    }
+}
+
+async fn apply_pending_runtime_update(
+    pending: &layout::PendingRuntime,
+    splash_tx: &std::sync::mpsc::Sender<SplashCmd>,
+) {
+    let (Some(version), Some(artifact)) = (pending.version.as_deref(), pending.artifact.as_deref())
+    else {
+        warn!("Pending update without a version or artifact");
+        return;
+    };
+    let artifact_path = layout::packages_dir(pending.runtime).join(artifact);
+    if !artifact_path.is_file() {
+        warn!(
+            "Pending update artifact is missing: {}",
+            artifact_path.display()
+        );
+        return;
+    }
+
+    let _ = splash_tx.send(SplashCmd::SetStatus("Applying update...".into()));
+    let _ = splash_tx.send(SplashCmd::BlockClose(true));
+    let result = platform::apply_update(
+        pending.runtime,
+        &artifact_path,
+        version,
+        None,
+        pending.updater_version.as_deref(),
+        false,
+    )
+    .await;
+    let _ = splash_tx.send(SplashCmd::BlockClose(false));
+    if let Err(error) = result {
+        error!("Pending update failed: {}", error);
+        update::quarantine(&artifact_path);
+        show_error(splash_tx, format!("Update failed: {}", error)).await;
+    }
+}
+
+async fn download_runtime(
+    runtime: layout::Runtime,
+    splash_tx: &std::sync::mpsc::Sender<SplashCmd>,
+) -> anyhow::Result<(std::path::PathBuf, update::UpdateManifest)> {
+    let manifest = update::fetch_manifest(runtime).await?;
+    let progress_tx = splash_tx.clone();
+    let path = update::download_update(
+        &manifest,
+        runtime,
+        move |percent, bps, downloaded, total| {
+            let _ = progress_tx.send(SplashCmd::SetProgress(percent));
+            let _ = progress_tx.send(SplashCmd::SetStatus(update::format_download_status(
+                percent, bps, downloaded, total,
+            )));
+        },
+    )
+    .await?;
+    Ok((path, manifest))
+}
+
+async fn switch_runtime(target: layout::Runtime, splash_tx: &std::sync::mpsc::Sender<SplashCmd>) {
+    layout::clear_rust_launch_count();
+    if platform::is_runtime_installed(target) {
+        let _ = splash_tx.send(SplashCmd::SetStatus(switching_status(target).into()));
+        if let Err(error) = layout::set_active_runtime(target) {
+            error!("Could not switch runtime: {}", error);
+            show_error(splash_tx, format!("Couldn't switch: {}", error)).await;
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let _ = install::rewrite_windows_shortcuts();
+            let _ = install::register_windows_uninstall_entry();
+        }
+        return;
+    }
+
+    let _ = splash_tx.send(SplashCmd::SetStatus(downloading_status(target).into()));
+    let (package_path, manifest) = match download_runtime(target, splash_tx).await {
+        Ok(downloaded) => downloaded,
+        Err(error) => {
+            error!("Could not download {:?}: {}", target, error);
+            show_error(splash_tx, format!("Couldn't switch: {}", error)).await;
+            return;
+        }
+    };
+
+    let _ = splash_tx.send(SplashCmd::HideProgress);
+    let _ = splash_tx.send(SplashCmd::SetStatus(switching_status(target).into()));
+    let _ = splash_tx.send(SplashCmd::BlockClose(true));
+
+    let electron_version = manifest.electron_version_for_current_platform();
+    let updater_version = manifest.updater_version_for_current_platform();
+    let result = platform::apply_update(
+        target,
+        &package_path,
+        &manifest.version,
+        electron_version.as_deref(),
+        updater_version.as_deref(),
+        true,
+    )
+    .await;
+    let _ = splash_tx.send(SplashCmd::BlockClose(false));
+    if let Err(error) = result {
+        error!("Could not install {:?}: {}", target, error);
+        update::quarantine(&package_path);
+        show_error(splash_tx, format!("Couldn't switch: {}", error)).await;
     }
 }

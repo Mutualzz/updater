@@ -41,6 +41,7 @@ struct SplashState {
     progress: Option<f64>,
     should_close: bool,
     allow_skip: bool,
+    block_close: bool,
 }
 
 struct SplashApp {
@@ -215,10 +216,20 @@ impl eframe::App for SplashApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
 
-        let (status, progress, should_close, allow_skip) = {
+        let (status, progress, should_close, allow_skip, block_close) = {
             let s = self.state.lock().unwrap();
-            (s.status.clone(), s.progress, s.should_close, s.allow_skip)
+            (
+                s.status.clone(),
+                s.progress,
+                s.should_close,
+                s.allow_skip,
+                s.block_close,
+            )
         };
+
+        if block_close && !should_close && ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
 
         if allow_skip {
             if ctx.input(|i| i.key_down(egui::Key::Space)) {
@@ -344,21 +355,27 @@ pub fn run(rx: std::sync::mpsc::Receiver<SplashCmd>, skip_launch: Option<Arc<Ato
         progress: None,
         should_close: false,
         allow_skip: false,
+        block_close: false,
     }));
 
     let state_tx = Arc::clone(&state);
-    std::thread::spawn(move || {
-        while let Ok(cmd) = rx.recv() {
-            let mut s = state_tx.lock().unwrap();
-            match cmd {
-                SplashCmd::SetStatus(text) => s.status = text,
-                SplashCmd::SetProgress(pct) => s.progress = Some(pct),
-                SplashCmd::HideProgress => s.progress = None,
-                SplashCmd::SetAllowSkip(allow) => s.allow_skip = allow,
-                SplashCmd::Close => {
-                    s.should_close = true;
-                    break;
-                }
+    std::thread::spawn(move || loop {
+        let Ok(cmd) = rx.recv() else {
+            let mut state = state_tx.lock().unwrap();
+            state.block_close = false;
+            state.should_close = true;
+            break;
+        };
+        let mut s = state_tx.lock().unwrap();
+        match cmd {
+            SplashCmd::SetStatus(text) => s.status = text,
+            SplashCmd::SetProgress(pct) => s.progress = Some(pct),
+            SplashCmd::HideProgress => s.progress = None,
+            SplashCmd::SetAllowSkip(allow) => s.allow_skip = allow,
+            SplashCmd::BlockClose(block) => s.block_close = block,
+            SplashCmd::Close => {
+                s.should_close = true;
+                break;
             }
         }
     });
@@ -374,6 +391,11 @@ pub fn run(rx: std::sync::mpsc::Receiver<SplashCmd>, skip_launch: Option<Arc<Ato
             .with_icon(app_icon()),
         centered: true,
         vsync: true,
+        #[cfg(target_os = "macos")]
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            builder.with_default_menu(false);
+        })),
         ..Default::default()
     };
 
