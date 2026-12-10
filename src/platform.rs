@@ -582,8 +582,49 @@ fn relaunch_bootstrapper() -> ! {
     std::process::exit(0);
 }
 
+const PROCESS_END_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn is_inside_data_root(executable: &Path) -> bool {
+    let root = crate::layout::data_root();
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    let executable = std::fs::canonicalize(executable).unwrap_or_else(|_| executable.to_path_buf());
+
+    #[cfg(windows)]
+    {
+        let root = root.to_string_lossy().to_lowercase();
+        let executable = executable.to_string_lossy().to_lowercase();
+        Path::new(&executable).starts_with(Path::new(&root))
+    }
+
+    #[cfg(not(windows))]
+    executable.starts_with(&root)
+}
+
+#[cfg(target_os = "linux")]
+fn process_executable(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn process_executable(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let length = unsafe {
+        libc::proc_pidpath(
+            pid as libc::c_int,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as u32,
+        )
+    };
+    if length <= 0 {
+        return None;
+    }
+    buffer.truncate(length as usize);
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buffer)))
+}
+
 #[cfg(unix)]
-pub async fn wait_for_process_exit(pid: u32, timeout: std::time::Duration) -> bool {
+async fn wait_for_process_exit(pid: u32, timeout: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
@@ -598,21 +639,96 @@ pub async fn wait_for_process_exit(pid: u32, timeout: std::time::Duration) -> bo
     }
 }
 
+#[cfg(unix)]
+pub async fn close_process(pid: u32, grace: std::time::Duration) -> bool {
+    if wait_for_process_exit(pid, grace).await {
+        return true;
+    }
+    let executable = process_executable(pid);
+    if !executable.as_deref().is_some_and(is_inside_data_root) {
+        warn!(
+            "Process {} is not a Mutualzz app ({:?}), leaving it running",
+            pid, executable
+        );
+        return false;
+    }
+    warn!(
+        "Mutualzz (pid {}) did not close in {:?}, ending it",
+        pid, grace
+    );
+    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) } != 0 {
+        warn!(
+            "Could not end pid {}: {}",
+            pid,
+            std::io::Error::last_os_error()
+        );
+    }
+    wait_for_process_exit(pid, PROCESS_END_TIMEOUT).await
+}
+
 #[cfg(windows)]
-pub async fn wait_for_process_exit(pid: u32, timeout: std::time::Duration) -> bool {
+pub async fn close_process(pid: u32, grace: std::time::Duration) -> bool {
+    use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE,
     };
-    let milliseconds = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+    let milliseconds =
+        |duration: std::time::Duration| u32::try_from(duration.as_millis()).unwrap_or(u32::MAX);
     tokio::task::spawn_blocking(move || unsafe {
-        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        let mut can_end = true;
+        let mut process = OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        );
+        if process.is_null() {
+            can_end = false;
+            process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        }
         if process.is_null() {
             return true;
         }
-        let result = WaitForSingleObject(process, milliseconds);
+        let closed = if WaitForSingleObject(process, milliseconds(grace)) == WAIT_OBJECT_0 {
+            true
+        } else if !can_end {
+            warn!("Mutualzz (pid {}) did not close and cannot be ended", pid);
+            false
+        } else {
+            let mut buffer = vec![0u16; 32_768];
+            let mut length = buffer.len() as u32;
+            let executable = (QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                buffer.as_mut_ptr(),
+                &mut length,
+            ) != 0)
+                .then(|| PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length as usize])));
+            if !executable.as_deref().is_some_and(is_inside_data_root) {
+                warn!(
+                    "Process {} is not a Mutualzz app ({:?}), leaving it running",
+                    pid, executable
+                );
+                false
+            } else {
+                warn!(
+                    "Mutualzz (pid {}) did not close in {:?}, ending it",
+                    pid, grace
+                );
+                if TerminateProcess(process, 1) == 0 {
+                    warn!(
+                        "Could not end pid {}: {}",
+                        pid,
+                        std::io::Error::last_os_error()
+                    );
+                }
+                WaitForSingleObject(process, milliseconds(PROCESS_END_TIMEOUT)) == WAIT_OBJECT_0
+            }
+        };
         CloseHandle(process);
-        result == WAIT_OBJECT_0
+        closed
     })
     .await
     .unwrap_or(false)

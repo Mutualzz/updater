@@ -527,8 +527,8 @@ async fn handle_pending_runtime(splash_tx: &std::sync::mpsc::Sender<SplashCmd>) 
         let _ = splash_tx.send(SplashCmd::SetStatus(
             "Waiting for Mutualzz to close...".into(),
         ));
-        if !platform::wait_for_process_exit(pid, std::time::Duration::from_secs(20)).await {
-            warn!("Mutualzz (pid {}) did not close, skipping the request", pid);
+        if !platform::close_process(pid, std::time::Duration::from_secs(20)).await {
+            warn!("Mutualzz (pid {}) is still running, skipping the request", pid);
             return;
         }
     }
