@@ -584,10 +584,29 @@ fn relaunch_bootstrapper() -> ! {
 
 const PROCESS_END_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-fn is_inside_data_root(executable: &Path) -> bool {
+#[cfg(target_os = "macos")]
+fn own_app_bundle() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    let executable = std::fs::canonicalize(&executable).unwrap_or(executable);
+    executable
+        .ancestors()
+        .find(|ancestor| {
+            ancestor
+                .extension()
+                .is_some_and(|extension| extension == "app")
+        })
+        .map(Path::to_path_buf)
+}
+
+fn is_mutualzz_executable(executable: &Path) -> bool {
     let root = crate::layout::data_root();
     let root = std::fs::canonicalize(&root).unwrap_or(root);
     let executable = std::fs::canonicalize(executable).unwrap_or_else(|_| executable.to_path_buf());
+
+    #[cfg(target_os = "macos")]
+    if own_app_bundle().is_some_and(|bundle| executable.starts_with(bundle)) {
+        return true;
+    }
 
     #[cfg(windows)]
     {
@@ -645,7 +664,7 @@ pub async fn close_process(pid: u32, grace: std::time::Duration) -> bool {
         return true;
     }
     let executable = process_executable(pid);
-    if !executable.as_deref().is_some_and(is_inside_data_root) {
+    if !executable.as_deref().is_some_and(is_mutualzz_executable) {
         warn!(
             "Process {} is not a Mutualzz app ({:?}), leaving it running",
             pid, executable
@@ -706,7 +725,7 @@ pub async fn close_process(pid: u32, grace: std::time::Duration) -> bool {
                 &mut length,
             ) != 0)
                 .then(|| PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length as usize])));
-            if !executable.as_deref().is_some_and(is_inside_data_root) {
+            if !executable.as_deref().is_some_and(is_mutualzz_executable) {
                 warn!(
                     "Process {} is not a Mutualzz app ({:?}), leaving it running",
                     pid, executable
